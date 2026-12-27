@@ -124,31 +124,56 @@ const lsave=n=>tx('n','readwrite',s=>s.put(n)).catch(bad);const delL=id=>tx('n',
 const putF=async(id,b)=>{await tx('f','readwrite',s=>s.put(b,id));if(FB)await fbPutF(id,b)};
 const getF=async id=>{let b=await tx('f','readonly',s=>s.get(id));if(b)return b;if(FB){try{b=await fbGetF(id);if(b){tx('f','readwrite',s=>s.put(b,id)).catch(()=>{});return b}}catch(e){}}};
 const delF=id=>{if(FB&&id)try{FB.ref('files/'+id).remove()}catch(e){}return tx('f','readwrite',s=>s.delete(id)).catch(()=>{})};
-const setM=()=>{const p=tx('m','readwrite',s=>s.put(M,'cfg')).catch(bad);if(FB){const j=JSON.stringify(pickM());if(j!==lastMS){lastMS=j;FB.ref('m').set({j}).catch(()=>{})}}return p};
+const setM=()=>{const p=tx('m','readwrite',s=>s.put(M,'cfg')).catch(bad);const j=JSON.stringify(pickM());if(lastMS!==null&&j!==lastMS){lastMS=j;queue('~m','set')}return p};
 /* ONLINE: Firebase Realtime Database (dati condivisi tra tutti) */
-let FB=null,lastMS='',fbL=0,rrT;const wr=new Map(),SYNCM=['cov','bg','hm'];
+let FB=null,lastMS=null,fbL=0,rrT,OUT={},seq=0,live=0,fbErr='',lastRx=0,syncing=0,syncT;const SYNCM=['cov','bg','hm'];
+/* coda persistente: ciò che non è ancora arrivato online resta salvato e viene rimandato */
+const saveOut=()=>tx('m','readwrite',s=>s.put(OUT,'out')).catch(()=>{});
+const netErr=e=>{const m=String(e&&(e.code||e.message)||e);if(/permission/i.test(m)){if(!fbErr)toast('Il database online rifiuta l’accesso: le modifiche restano solo su questo telefono');fbErr='permesso negato'}else fbErr=m};
+const send=k=>{if(!FB||!OUT[k])return;const v=OUT[k].v,done=()=>{if(OUT[k]&&OUT[k].v===v){delete OUT[k];saveOut()}fbErr=''};try{let p;if(k==='~m')p=FB.ref('m').set({j:JSON.stringify(pickM())});else{const n=byId(k);if(OUT[k].op==='del')p=FB.ref('n/'+k).remove();else if(n)p=FB.ref('n/'+k).set({j:JSON.stringify(n),t:Date.now()});else return done()}p.then(done,netErr)}catch(e){netErr(e)}};
+const queue=(k,op)=>{OUT[k]={op,v:Date.now()+':'+(++seq)};saveOut();send(k)};
 const homeN=()=>({h:1,id:null,m3:M.hm});
 const pickM=()=>{const o={};for(const k of SYNCM)if(M[k]!=null)o[k]=M[k];return o};
-const save=n=>{if(n.h){if(n.m3)M.hm=n.m3;else delete M.hm;return setM()}const p=lsave(n);if(FB)try{const j=JSON.stringify(n);wr.set(n.id,j);FB.ref('n/'+n.id).set({j,t:Date.now()}).catch(()=>toast('Salvato sul telefono, non ancora online'))}catch(e){}return p};
-const delN=id=>{if(FB)try{FB.ref('n/'+id).remove()}catch(e){}return delL(id)};
-const fbInit=()=>{try{const c=window.FBCFG;if(!c||!c.databaseURL||!c.apiKey||!window.firebase)return;firebase.initializeApp(c);{const db=firebase.database();FB={ref:p=>db.ref('dalia/'+p)}}}catch(e){FB=null}};
+const save=n=>{if(n.h){if(n.m3)M.hm=n.m3;else delete M.hm;return setM()}const p=lsave(n);queue(n.id,'set');return p};
+const delN=id=>{queue(id,'del');return delL(id)};
+const fbInit=()=>{try{const c=window.FBCFG;if(!c||!c.databaseURL||!c.apiKey||!window.firebase)return;firebase.initializeApp(c);{const db=firebase.database();FB={ref:p=>db.ref('dalia/'+p),on:()=>db.goOnline(),off:()=>db.goOffline()}}}catch(e){FB=null}};
 const fbGet=p=>new Promise(res=>{let d=0;const t=setTimeout(()=>{if(!d){d=1;res(null)}},7000);try{FB.ref(p).once('value').then(x=>{if(!d){d=1;clearTimeout(t);res(x)}}).catch(()=>{if(!d){d=1;res(null)}})}catch(e){res(null)}});
 const b64=b=>{let s='';const u=new Uint8Array(b);for(let i=0;i<u.length;i+=8192)s+=String.fromCharCode.apply(null,u.subarray(i,i+8192));return btoa(s)};
 const fbPutF=async(id,b)=>{if(b.byteLength>8e6){toast('File troppo grande per la condivisione online (max 8 MB): resta solo su questo telefono');return}try{if(b.byteLength>3e5)toast('Carico online…');const s=b64(b),c=[];for(let i=0;i<s.length;i+=8e5)c.push(s.slice(i,i+8e5));await FB.ref('files/'+id).set({n:c.length,c})}catch(e){toast('File non condiviso online')}};
 const fbGetF=async id=>{const x=await FB.ref('files/'+id).once('value');if(!x.exists())return;const v=x.val(),c=Array.isArray(v.c)?v.c:Object.keys(v.c).sort((a,b)=>a-b).map(k=>v.c[k]),bin=atob(c.join('')),u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return u.buffer};
-const applyM=v=>{try{const o=JSON.parse(v.j);let ch=0;for(const k of SYNCM){const a=o[k];if(a===undefined&&M[k]==null)continue;if(JSON.stringify(a)!==JSON.stringify(M[k])){if(a===undefined)delete M[k];else M[k]=a;ch=1}}lastMS=JSON.stringify(pickM());if(ch){tx('m','readwrite',s=>s.put(M,'cfg')).catch(()=>{});rr()}}catch(e){}};
-const rr=()=>{clearTimeout(rrT);rrT=setTimeout(function f(){if(busy||document.body.classList.contains('ed')||$('.cd')||(document.activeElement&&/INPUT|TEXTAREA/.test(document.activeElement.tagName))){rrT=setTimeout(f,1500);return}try{if(cur&&!byId(cur))cur=null;badge();tm();view(cur,{s:1})}catch(e){}},600)};
-const fbListen=()=>{if(fbL)return;fbL=1;const r=FB.ref('n');
- const up=x=>{try{const j=x.val().j,o=JSON.parse(j);if(wr.get(o.id)===j)return;const i=N.findIndex(y=>y.id===o.id);if(i>=0){if(JSON.stringify(N[i])===j)return;N[i]=o}else N.push(o);lsave(o);rr()}catch(e){}};
- r.on('child_added',up);r.on('child_changed',up);
- r.on('child_removed',x=>{const i=N.findIndex(y=>y.id===x.key);if(i<0)return;N.splice(i,1);delL(x.key);rr()});
- FB.ref('m').on('value',x=>{if(x.exists())applyM(x.val())})};
+const applyM=v=>{try{if(OUT['~m'])return;const o=JSON.parse(v.j);let ch=0;for(const k of SYNCM){const a=o[k];if(a===undefined&&M[k]==null)continue;if(JSON.stringify(a)!==JSON.stringify(M[k])){if(a===undefined)delete M[k];else M[k]=a;ch=1}}lastMS=JSON.stringify(pickM());if(ch){tx('m','readwrite',s=>s.put(M,'cfg')).catch(()=>{});rr()}}catch(e){}};
+/* ridisegna la schermata aperta, anche "Da comprare", Scadenze, Oggi e Calendario */
+const rr=()=>{clearTimeout(rrT);rrT=setTimeout(function f(){const a=document.activeElement;if(busy||RD||document.body.classList.contains('ed')||(a&&/INPUT|TEXTAREA/.test(a.tagName)&&a.closest('#app,.fe'))){rrT=setTimeout(f,1000);return}
+ const go=g=>{try{g()}catch(e){console.error(e)}};go(()=>{if(cur&&!byId(cur))cur=null;badge();tm();view(cur,{s:1})});if($('.fa'))go(acqR);if($('.ft'))go(todR);if($('.fc'))go(calR);const d=$('.fu:not(.fe):not(.fc):not(.ft):not(.fd):not(.fa) .fr .a');if(d)go(()=>showDl(d.dataset.f))},250)};
+/* aggiorna l'oggetto esistente: menu e moduli già aperti non riscrivono dati vecchi */
+const put=o=>{const c=byId(o.id);if(!c){N.push(o);lsave(o);return 1}if(JSON.stringify(c)===JSON.stringify(o))return 0;for(const k in c)if(!(k in o))delete c[k];Object.assign(c,o);lsave(c);return 1};
+const drop=id=>{const i=N.findIndex(y=>y.id===id);if(i<0)return 0;N.splice(i,1);delL(id);return 1};
+const fbListen=()=>{if(fbL)return;fbL=1;const r=FB.ref('n'),lost=e=>{fbL=0;netErr(e)};
+ const up=x=>{try{const o=JSON.parse(x.val().j);lastRx=Date.now();if(OUT[o.id])return;if(put(o))rr()}catch(e){}};
+ r.on('child_added',up,lost);r.on('child_changed',up,lost);
+ r.on('child_removed',x=>{lastRx=Date.now();if(!OUT[x.key]&&drop(x.key))rr()},lost);
+ FB.ref('m').on('value',x=>{if(x.exists())applyM(x.val())},netErr)};
 const markSeeded=()=>{M.seeded=1;for(const k of['m1','m2','m3','m4','m5','m6','m7'])M[k]=1;return setM()};
-const syncRemote=async()=>{const[sn,sm]=await Promise.all([fbGet('n'),fbGet('m')]);if(!sn)return false;
- if(sn.exists()){const R=[];sn.forEach(c=>{try{R.push(JSON.parse(c.val().j))}catch(e){}});for(const x of N)if(!R.some(y=>y.id===x.id))delL(x.id);N=R;await Promise.all(R.map(lsave))}
- else{const w=await FB.ref('seeded').transaction(v=>v?undefined:Date.now());if(w.committed){if(!N.length)seed();await Promise.all(N.map(save))}}
- if(sm&&sm.exists())applyM(sm.val());await markSeeded();fbListen();return true};
-const pushAll=async files=>{if(!FB)return;try{const o={};N.forEach(n=>{const j=JSON.stringify(n);wr.set(n.id,j);o[n.id]={j,t:Date.now()}});await FB.ref('n').set(o);if(files)for(const[id,v]of Object.entries(files)){const u=Uint8Array.from(atob(v),c=>c.charCodeAt(0));await fbPutF(id,u.buffer)}lastMS='';await setM()}catch(e){toast('Ripristino non condiviso online')}};
+const syncRemote=async()=>{if(!FB)return false;const[sn,sm]=await Promise.all([fbGet('n'),fbGet('m')]);if(!sn)return false;lastRx=Date.now();fbErr='';
+ for(const[k,x]of Object.entries(OUT))if(x.op==='del')drop(k);
+ if(sn.exists()){const R=new Map();sn.forEach(c=>{try{const o=JSON.parse(c.val().j);R.set(o.id,o)}catch(e){}});
+  for(const[id,o]of R)if(!OUT[id])put(o);
+  let loc=N.filter(n=>!R.has(n.id)&&!OUT[n.id]);
+  if(!M.v4){/* prima volta: recupera ciò che era rimasto fermo su questo telefono */
+   const ok=new Set(R.keys()),dup=n=>[...R.values()].some(o=>o.p===n.p&&o.t===n.t&&o.k===n.k);let more=1;
+   while(more){more=0;loc=loc.filter(n=>{if((n.p==null||ok.has(n.p))&&!dup(n)){ok.add(n.id);queue(n.id,'set');more=1;return false}return true})}}
+  for(const n of loc)drop(n.id)}
+ else{const w=await FB.ref('seeded').transaction(v=>v?undefined:Date.now());if(w.committed){if(!N.length)seed();N.forEach(n=>queue(n.id,'set'));lastMS=''}}
+ for(const k in OUT)send(k);
+ if(sm&&sm.exists())applyM(sm.val());M.v4=1;await markSeeded();fbListen();rr();return true};
+/* riprova finché non riesce, e di nuovo ogni volta che l'app torna in primo piano */
+const resync=async()=>{if(syncing||!FB)return false;syncing=1;clearTimeout(syncT);let ok=false;try{ok=await syncRemote()}catch(e){netErr(e)}syncing=0;if(!ok)syncT=setTimeout(resync,8000);return ok};
+const wake=()=>{if(!FB||document.hidden)return;try{FB.off();FB.on()}catch(e){}resync()};
+document.addEventListener('visibilitychange',wake);addEventListener('online',wake);addEventListener('pageshow',e=>{if(e.persisted)wake()});
+const testSync=async()=>{let m;if(!FB)m='Firebase non si è caricato. Controlla la connessione, poi chiudi e riapri Dalia.';else{toast('Provo…');const v=Date.now();const r=await Promise.race([FB.ref('ping').set(v).then(()=>FB.ref('ping').once('value')).then(x=>x.val()===v?'ok':'diverso',e=>String(e.code||e.message||e)),new Promise(o=>setTimeout(()=>o('tempo'),8000))]);
+  m=r==='ok'?'Funziona: questo telefono scrive e legge online.':/permission/i.test(r)?'Firebase rifiuta l’accesso. Vanno cambiate le regole del database.':r==='tempo'?'Il server non risponde. Controlla la connessione.':'Errore: '+r}
+ const w=Object.keys(OUT).length;pop([[esc(m),()=>{}],[`In attesa di invio: ${w}`,()=>{}],[`Ultimo dato ricevuto: ${lastRx?new Date(lastRx).toLocaleTimeString('it-IT'):'nessuno'}`,()=>{}],['Sincronizza ora',()=>{wake();toast('Sincronizzo…')}]],'ctr')};
+const pushAll=async files=>{if(!FB)return;try{OUT={};await saveOut();const o={};N.forEach(n=>{o[n.id]={j:JSON.stringify(n),t:Date.now()}});await FB.ref('n').set(o);if(files)for(const[id,v]of Object.entries(files)){const u=Uint8Array.from(atob(v),c=>c.charCodeAt(0));await fbPutF(id,u.buffer)}lastMS='';await setM()}catch(e){toast('Ripristino non condiviso online')}};
 
 /* UTILITA */
 const iso=d=>new Date(d.getTime()-d.getTimezoneOffset()*6e4).toISOString().slice(0,10);
@@ -332,7 +357,7 @@ $('#fi').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)re
  pop([[`Sostituisci TUTTI i dati con il backup (${o.nodes.length} elementi)`,async()=>{try{const d=await db,t=d.transaction(['n','m','f'],'readwrite');t.objectStore('n').clear();t.objectStore('f').clear();for(const[k,v]of Object.entries(o.files||{}))t.objectStore('f').put(Uint8Array.from(atob(v),c=>c.charCodeAt(0)).buffer,k);o.nodes.forEach(n=>t.objectStore('n').put(n));t.objectStore('m').put(o.meta||{},'cfg');t.oncomplete=()=>{N=o.nodes;M=o.meta||{};cur=null;pushAll(o.files);badge();view(null);toast('Backup ripristinato')};t.onerror=t.onabort=()=>toast('Ripristino fallito: i dati attuali sono intatti')}catch(e){toast('Ripristino fallito')}},'rd'],['Annulla',()=>{}]],'ctr')}catch(x){toast('File non valido o incompleto: nessuna modifica fatta')}};
 const check=async()=>{try{const S=await tx('n','readonly',x=>x.getAll()),sm=new Map(S.map(x=>[x.id,JSON.stringify(x)]));let bad=0;for(const n of N)if(sm.get(n.id)!==JSON.stringify(n))bad++;const ex=S.filter(x=>!N.find(n=>n.id===x.id)).length,per=navigator.storage&&navigator.storage.persisted?await navigator.storage.persisted():null;
  pop([[(bad||ex)?`ATTENZIONE: differenze trovate (${bad} diversi, ${ex} in più). Esporta subito un backup.`:`Tutto salvato: ${N.length} elementi coincidono con l’archivio del telefono.`,()=>{}],[`Archivio protetto da iOS: ${per===null?'non verificabile':per?'sì':'no (può essere cancellato se il telefono finisce lo spazio)'}`,()=>{}],['Chiudi',()=>{}]],'ctr')}catch(e){toast('Verifica non riuscita: archivio non leggibile')}};
-const VER=3;const settings=async()=>{let u='non disponibile';try{const e=await navigator.storage.estimate();u=(e.usage/1048576).toFixed(1)+' MB'}catch(e){}return pop([[`Versione di Dalia: ${VER}`,()=>{}],[`Online: ${FB?'attivo (dati condivisi)':'non attivo'}`,()=>{}],[`Spazio usato da Dalia: ${u}`,()=>{}],['Verifica salvataggio',check],['Esporta backup',exp],['Importa backup',()=>$('#fi').click()],[`Soglia badge: ${M.th??10} giorni`,async()=>{const r=await ask('Giorni per il badge',[{type:'number',v:M.th??10}]);if(r&&r[0]!==''){M.th=Math.max(0,+r[0]);setM();badge()}}],[`Animazioni: ${M.anim===false?'disattivate':'attive'}`,()=>{M.anim=M.anim===false;setM();para();runSnow()}],['Badge sull’icona dell’app',async()=>{try{toast(await Notification.requestPermission()==='granted'?'Badge icona attivo':'Permesso negato');badge()}catch(e){toast('Disponibile solo con l’app installata dalla Home')}}],['Sfondo generale',async()=>{const r=await ask('Sfondo home',[{type:'color',v:M.bg||'#F8D3E0'}]);if(r){M.bg=r[0];setM();tm()}}]],'ctr')};
+const VER=4;const settings=async()=>{let u='non disponibile';try{const e=await navigator.storage.estimate();u=(e.usage/1048576).toFixed(1)+' MB'}catch(e){}return pop([[`Versione di Dalia: ${VER}`,()=>{}],[`Online: ${FB?'attivo (dati condivisi)':'non attivo'}`,()=>{}],['Prova sincronizzazione',testSync],[`Spazio usato da Dalia: ${u}`,()=>{}],['Verifica salvataggio',check],['Esporta backup',exp],['Importa backup',()=>$('#fi').click()],[`Soglia badge: ${M.th??10} giorni`,async()=>{const r=await ask('Giorni per il badge',[{type:'number',v:M.th??10}]);if(r&&r[0]!==''){M.th=Math.max(0,+r[0]);setM();badge()}}],[`Animazioni: ${M.anim===false?'disattivate':'attive'}`,()=>{M.anim=M.anim===false;setM();para();runSnow()}],['Badge sull’icona dell’app',async()=>{try{toast(await Notification.requestPermission()==='granted'?'Badge icona attivo':'Permesso negato');badge()}catch(e){toast('Disponibile solo con l’app installata dalla Home')}}],['Sfondo generale',async()=>{const r=await ask('Sfondo home',[{type:'color',v:M.bg||'#F8D3E0'}]);if(r){M.bg=r[0];setM();tm()}}]],'ctr')};
 /* RICERCA */
 const nz=s=>String(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
 const lev=(a,b)=>{const d=Array.from({length:a.length+1},(_,i)=>[i]);for(let j=1;j<=b.length;j++)d[0][j]=j;for(let i=1;i<=a.length;i++)for(let j=1;j<=b.length;j++)d[i][j]=Math.min(d[i-1][j]+1,d[i][j-1]+1,d[i-1][j-1]+(a[i-1]===b[j-1]?0:1));return d[a.length][b.length]};
@@ -497,9 +522,9 @@ const seed=()=>{let o=0;const A=(t,p,x={})=>{const n={id:uid(),p,t,k:'m',o:o++,.
  for(const[p,l]of Object.entries(S)){C[p]={};for(const t of l)C[p][t]=t[0]==='*'?A(t.slice(1),R[p].id,{agg:1,o:-1}):A(t,R[p].id)}
  const K=(t,p,d)=>N.push({id:uid(),p:p.id,t,k:'t',o:o++,due:addd(d)});
  K('Prenotare una visita di controllo',C['Visite']['Mediche'],10);K('Cercare un cappotto',C['Vestiti']['Da comprare'],20)};
-(async()=>{try{N=await tx('n','readonly',s=>s.getAll())||[];M=await tx('m','readonly',s=>s.get('cfg'))||{}}catch(e){toast('Archivio locale non disponibile: i dati non verranno salvati')}
- fbInit();let rok=0;if(FB){if(N.length)syncRemote().then(ok=>{if(ok)rr()});else rok=await syncRemote()}
- if(!M.seeded){if(FB&&!rok){toast('Serve internet la prima volta per scaricare i dati condivisi');const rt=()=>syncRemote().then(ok=>{if(ok)rr();else setTimeout(rt,10000)});setTimeout(rt,10000)}else{if(!N.length){seed();await Promise.all(N.map(save))}await markSeeded()}}
+(async()=>{try{N=await tx('n','readonly',s=>s.getAll())||[];M=await tx('m','readonly',s=>s.get('cfg'))||{};OUT=await tx('m','readonly',s=>s.get('out'))||{}}catch(e){toast('Archivio locale non disponibile: i dati non verranno salvati')}
+ fbInit();lastMS=JSON.stringify(pickM());let rok=0;if(FB){if(N.length)resync();else rok=await resync()}
+ if(!M.seeded){if(FB&&!rok){toast('Serve internet la prima volta per scaricare i dati condivisi');}else{if(!N.length){seed();await Promise.all(N.map(save))}await markSeeded()}}
  try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}
  if(!M.m1){const a=N.find(x=>x.p===null&&x.t==='Acquisti');if(a&&a.buy==null){a.buy=1;save(a)}M.m1=1;setM()}if(!M.m2){if(!N.find(x=>x.p===null&&x.t==='Progetti')){const nn=seasons(Math.max(-1,...N.filter(x=>x.p===null).map(x=>x.o))+1);await Promise.all(nn.map(save))}M.m2=1;setM()}if(!M.m3){if(!N.find(x=>x.cal)){const c={id:uid(),p:null,t:'Calendario',k:'m',o:Math.max(-1,...N.filter(x=>x.p===null).map(x=>x.o))+1,cal:1};N.push(c);await save(c)}M.m3=1;setM()}if(!M.m4){if(!N.find(x=>x.ur)){const c={id:uid(),p:null,t:'Urgente',k:'m',o:Math.max(-1,...N.filter(x=>x.p===null).map(x=>x.o))+1,ur:1,c:'#d4373f'};N.push(c);await save(c)}M.m4=1;setM()}if(!M.m5){for(const t of N)if(t.k==='t'&&t.bu==null&&buy(byId(t.p))&&((t.fd||[]).some(x=>x.t==='price')||t.st==='a')){t.bu=1;save(t)}M.m5=1;setM()}if(!M.m6){M.m6=1;setM()}if(!M.m7){for(const g of N.filter(x=>x.sc&&x.k==='m'&&N.some(c=>c.p===x.id))){N.filter(c=>c.p===g.id&&c.k==='m').forEach(c=>{c.sc=1;save(c)});delete g.sc;save(g)}M.m7=1;setM()}if(!M.m8){if(!N.find(x=>x.dc)){const ac=N.find(x=>x.p===null&&x.t==='Acquisti'),c={id:'dalia-da-comprare',p:null,t:'Da comprare',k:'m',o:ac?ac.o+.5:Math.max(-1,...N.filter(x=>x.p===null).map(x=>x.o))+1,dc:1};N.push(c);await save(c)}M.m8=1;setM()}badge();view(null);if(N.length&&(!M.lb||Date.now()-M.lb>30*864e5))setTimeout(()=>toast(M.lb?'Ultimo backup di oltre 30 giorni fa: tieni premuto "dalia." per esportarne uno':'Nessun backup fatto: tieni premuto "dalia." per esportarlo'),2500);if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{})})();
 </script></body></html>
